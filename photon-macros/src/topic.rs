@@ -145,11 +145,41 @@ pub fn topic_impl(attr: TokenStream, item: TokenStream) -> TokenStream {
         #input
 
         impl #struct_name {
-            /// Publish this event on an explicit [`photon::Photon`] handle (preferred).
+            /// Publish this event on an explicit [`photon::Photon`] handle as an unattributed
+            /// system publish.
+            ///
+            /// The envelope's `actor_json` is `{"System":{"operation":"photon_publish"}}`, so
+            /// subscribers can't tell who caused the event. When a user's request (or any job
+            /// that already runs as a known actor) publishes, use [`Self::publish_on_as`] instead
+            /// so subscribers and delivery checks see that actor.
             pub async fn publish_on(self, photon: &photon::Photon) -> photon::Result<String> {
-                let payload_json = serde_json::to_value(&self)?;
                 let actor_json =
                     serde_json::json!({"System": {"operation": "photon_publish"}});
+                self.publish_on_as(photon, &actor_json).await
+            }
+
+            /// Publish this event on an explicit [`photon::Photon`] handle, attributed to `actor`.
+            ///
+            /// `actor` is serialized with `serde_json` and stored as the envelope's `actor_json`.
+            /// Pass the publisher's own actor (for example the request's session actor), not a
+            /// stand-in: `#[photon::subscribe]` handlers rebuild it through the host's
+            /// [`photon::IdentityFactory`], and live-update gates use it to decide who may see
+            /// the event. A `serde_json::Value` works when the host already holds actor JSON.
+            ///
+            /// # Errors
+            ///
+            /// Returns an error if `actor` or the payload can't be serialized, the `keyed_by`
+            /// field is missing, or the storage adapter rejects the append.
+            pub async fn publish_on_as<A>(
+                self,
+                photon: &photon::Photon,
+                actor: &A,
+            ) -> photon::Result<String>
+            where
+                A: serde::Serialize + Sync + ?Sized,
+            {
+                let actor_json = serde_json::to_value(actor)?;
+                let payload_json = serde_json::to_value(&self)?;
                 #topic_key_extract
                 photon.publish(
                     #topic_name_lit,
@@ -171,6 +201,29 @@ pub fn topic_impl(attr: TokenStream, item: TokenStream) -> TokenStream {
                     )
                 })?;
                 self.publish_on(&photon).await
+            }
+
+            /// Publish via the process-wide Photon from [`photon::configure`], attributed to
+            /// `actor`.
+            ///
+            /// Same as [`Self::publish_on_as`]; prefer that with an explicit handle.
+            ///
+            /// # Errors
+            ///
+            /// Returns an error if Photon isn't configured, or for the reasons listed on
+            /// [`Self::publish_on_as`].
+            pub async fn publish_as<A>(self, actor: &A) -> photon::Result<String>
+            where
+                A: serde::Serialize + Sync + ?Sized,
+            {
+                let photon = photon::default().ok_or_else(|| {
+                    photon::PhotonError::Internal(
+                        "Photon not configured. Call photon::configure() at startup, \
+                         or use publish_on_as(&photon, actor)."
+                            .to_string()
+                    )
+                })?;
+                self.publish_on_as(&photon, actor).await
             }
 
             /// Subscribe using an explicit [`photon::Photon`] handle (preferred).
