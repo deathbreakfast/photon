@@ -57,6 +57,36 @@ mod topic;
 /// }
 /// ```
 ///
+/// # Generated methods
+///
+/// | Method | Envelope actor |
+/// |--------|----------------|
+/// | `publish_on(&photon)` / `publish()` | `{"System":{"operation":"photon_publish"}}` |
+/// | `publish_on_as(&photon, &actor)` / `publish_as(&actor)` | `actor`, serialized with `serde_json` |
+/// | `subscribe_on(&photon, opts)` / `subscribe(opts)` | typed stream of `Envelope<Self>` |
+///
+/// # Which publish to use
+///
+/// Use `publish_on_as` whenever the code that publishes runs as a known actor: a user's request,
+/// or a background job that started as that actor. Pass that same actor, never a substitute.
+/// Subscribers then rebuild the publisher's identity through the host's
+/// [`IdentityFactory`](https://docs.rs/uf-photon/latest/photon/trait.IdentityFactory.html), and
+/// live-update gates (in `photon-leptos`) can see who made the change. Photon doesn't depend on
+/// any particular actor type: anything that implements `serde::Serialize` works, including a
+/// `serde_json::Value` the host already holds.
+///
+/// Keep `publish_on` for work that really is unattributed system work, such as a scheduled job
+/// whose actor is the system from the start.
+///
+/// ```ignore
+/// # async fn demo(photon: &photon::Photon, session_actor: &impl serde::Serialize) -> photon::Result<()> {
+/// NoteEdited { note_id: "n-1".into() }
+///     .publish_on_as(photon, session_actor)
+///     .await?;
+/// # Ok(())
+/// # }
+/// ```
+///
 /// Full attribute reference: [`photon::config`](https://docs.rs/uf-photon/latest/photon/config/#photon-topic).
 /// Getting started: [Embedded](https://docs.rs/uf-photon/latest/photon/#embedded-one-binary).
 ///

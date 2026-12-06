@@ -91,6 +91,8 @@ Defined in `photon-macros/src/topic.rs`. Full usage: [`topic` macro rustdoc](htt
 | `shards` | no | integer | Virtual shard count for group topics (default 32). |
 | `shard_by` | no | field name | JSON field for shard routing when publish has no explicit key. |
 
+**Publish methods and the envelope actor:** `publish_on(&photon)` / `publish()` record `{"System":{"operation":"photon_publish"}}` as the event's `actor_json`. `publish_on_as(&photon, &actor)` / `publish_as(&actor)` record the caller's actor instead (any `serde::Serialize` value, including `serde_json::Value`). Use the `_as` forms whenever the publisher runs as a known actor, so `#[photon::subscribe]` handlers and live-update delivery checks see who made the change.
+
 `schema_json` on [`TopicDescriptor`](../../photon_backend/struct.TopicDescriptor.html) lists the struct's serialized field names and marks `#[photon(personal)]` fields with `"x-personal": true` (`TopicDescriptor::personal_fields()` returns them); it is metadata only and not validated at publish time. Expansion details: [`docs/macro-expansion.md`](macro-expansion.md).
 
 ### `#[photon::subscribe]`
