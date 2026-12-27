@@ -6,19 +6,20 @@ use std::time::Duration;
 
 use async_stream::stream;
 use async_trait::async_trait;
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use dashmap::DashMap;
 use futures::stream::Stream;
 use serde_json::Value;
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePool, SqlitePoolOptions};
-use sqlx::Row;
+use sqlx::{QueryBuilder, Row, Sqlite};
 use tokio::sync::broadcast;
 use uuid::Uuid;
 
 use photon_backend::models::Event;
 use photon_backend::{
-    open_stored_event, seal_event_for_storage, topic_filter_matches, PhotonError, Result,
-    StorageCapabilities, StoragePort, TransportCrypto,
+    open_stored_event, seal_event_for_storage, topic_filter_matches, ListEventsQuery, PhotonError,
+    Result, StorageCapabilities, StoragePort, SubscriptionControl, SubscriptionPause,
+    TransportCrypto,
 };
 
 use crate::config::sqlite_path_from_env;
@@ -153,9 +154,43 @@ impl SqliteStoragePort {
         .map_err(map_sqlx)?;
 
         sqlx::query(
+            "CREATE INDEX IF NOT EXISTS idx_events_topic_created
+             ON events(topic_name, created_at)",
+        )
+        .execute(pool)
+        .await
+        .map_err(map_sqlx)?;
+
+        sqlx::query("CREATE INDEX IF NOT EXISTS idx_events_created ON events(created_at)")
+            .execute(pool)
+            .await
+            .map_err(map_sqlx)?;
+
+        sqlx::query(
             "CREATE TABLE IF NOT EXISTS checkpoints (
                 checkpoint_key TEXT PRIMARY KEY,
                 last_seq INTEGER NOT NULL
+            )",
+        )
+        .execute(pool)
+        .await
+        .map_err(map_sqlx)?;
+
+        sqlx::query(
+            "CREATE TABLE IF NOT EXISTS subscription_controls (
+                subscription TEXT PRIMARY KEY,
+                paused_by TEXT NOT NULL,
+                paused_at TEXT NOT NULL
+            )",
+        )
+        .execute(pool)
+        .await
+        .map_err(map_sqlx)?;
+
+        sqlx::query(
+            "CREATE TABLE IF NOT EXISTS subscription_rewinds (
+                subscription TEXT PRIMARY KEY,
+                generation INTEGER NOT NULL
             )",
         )
         .execute(pool)
@@ -244,47 +279,53 @@ impl SqliteStoragePort {
             .transpose()
     }
 
-    async fn fetch_list_by_topic(
-        &self,
-        topic_name: &str,
-        topic_key: Option<&str>,
-        after_seq: Option<i64>,
-        limit: usize,
-    ) -> Result<Vec<Event>> {
-        if limit == 0 {
+    async fn fetch_list_events(&self, query: &ListEventsQuery) -> Result<Vec<Event>> {
+        if query.limit == 0 {
             return Ok(Vec::new());
         }
-        let after = after_seq.unwrap_or(0);
-        let limit_i = i64::try_from(limit).unwrap_or(i64::MAX);
-        let rows = if let Some(key) = topic_key {
-            sqlx::query(
-                "SELECT event_id, topic_name, topic_key, seq, actor_json, payload_json, created_at
-                 FROM events
-                 WHERE topic_name = ? AND topic_key = ? AND seq > ?
-                 ORDER BY seq ASC
-                 LIMIT ?",
-            )
-            .bind(topic_name)
-            .bind(key)
-            .bind(after)
-            .bind(limit_i)
-            .fetch_all(&self.pool)
-            .await
-        } else {
-            sqlx::query(
-                "SELECT event_id, topic_name, topic_key, seq, actor_json, payload_json, created_at
-                 FROM events
-                 WHERE topic_name = ? AND seq > ?
-                 ORDER BY seq ASC
-                 LIMIT ?",
-            )
-            .bind(topic_name)
-            .bind(after)
-            .bind(limit_i)
-            .fetch_all(&self.pool)
-            .await
+        let from_oldest = query.pages_from_oldest();
+        let order = |ascending: bool| {
+            let dir = if ascending { "ASC" } else { "DESC" };
+            if query.orders_by_seq() {
+                format!("seq {dir}")
+            } else {
+                format!("created_at {dir}, seq {dir}")
+            }
+        };
+        let mut builder = QueryBuilder::<Sqlite>::new(
+            "SELECT event_id, topic_name, topic_key, seq, actor_json, payload_json, created_at
+             FROM (SELECT event_id, topic_name, topic_key, seq, actor_json, payload_json, created_at
+                   FROM events WHERE 1 = 1",
+        );
+        push_event_filters(
+            &mut builder,
+            query.topic.as_deref(),
+            query.key.as_deref(),
+            query.since,
+        );
+        if let Some(after) = query.after_seq {
+            builder.push(" AND seq > ").push_bind(after);
         }
-        .map_err(map_sqlx)?;
+        if let Some(before) = query.before_seq {
+            builder.push(" AND seq < ").push_bind(before);
+        }
+        if let Some(until) = query.until {
+            builder
+                .push(" AND created_at < ")
+                .push_bind(until.to_rfc3339());
+        }
+        builder
+            .push(" ORDER BY ")
+            .push(order(from_oldest))
+            .push(" LIMIT ")
+            .push_bind(i64::try_from(query.limit).unwrap_or(i64::MAX))
+            .push(") ORDER BY ")
+            .push(order(!query.newest_first));
+        let rows = builder
+            .build()
+            .fetch_all(&self.pool)
+            .await
+            .map_err(map_sqlx)?;
 
         rows.iter()
             .map(row_to_event)
@@ -292,26 +333,45 @@ impl SqliteStoragePort {
             .collect()
     }
 
-    async fn fetch_list_recent(&self, limit: usize) -> Result<Vec<Event>> {
-        if limit == 0 {
-            return Ok(Vec::new());
-        }
-        let limit_i = i64::try_from(limit).unwrap_or(i64::MAX);
-        let rows = sqlx::query(
-            "SELECT event_id, topic_name, topic_key, seq, actor_json, payload_json, created_at
-             FROM events
-             ORDER BY created_at DESC, seq DESC
-             LIMIT ?",
-        )
-        .bind(limit_i)
-        .fetch_all(&self.pool)
-        .await
-        .map_err(map_sqlx)?;
+    async fn fetch_count(
+        &self,
+        topic_name: Option<&str>,
+        topic_key: Option<&str>,
+        since: Option<DateTime<Utc>>,
+    ) -> Result<u64> {
+        let mut builder = QueryBuilder::<Sqlite>::new("SELECT COUNT(*) FROM events WHERE 1 = 1");
+        push_event_filters(&mut builder, topic_name, topic_key, since);
+        let count: i64 = builder
+            .build_query_scalar()
+            .fetch_one(&self.pool)
+            .await
+            .map_err(map_sqlx)?;
+        Ok(u64::try_from(count).unwrap_or(0))
+    }
+}
 
-        rows.iter()
-            .map(row_to_event)
-            .map(|event| event.and_then(|event| open_stored_event(&self.crypto, event)))
-            .collect()
+/// Append the topic, key and `since` filters shared by listing and counting.
+///
+/// `created_at` is stored as `to_rfc3339()` text (UTC, `+00:00`), whose text order matches time
+/// order, so binding `since` in the same format compares correctly.
+fn push_event_filters(
+    builder: &mut QueryBuilder<Sqlite>,
+    topic_name: Option<&str>,
+    topic_key: Option<&str>,
+    since: Option<DateTime<Utc>>,
+) {
+    if let Some(topic) = topic_name {
+        builder
+            .push(" AND topic_name = ")
+            .push_bind(topic.to_owned());
+    }
+    if let Some(key) = topic_key {
+        builder.push(" AND topic_key = ").push_bind(key.to_owned());
+    }
+    if let Some(since) = since {
+        builder
+            .push(" AND created_at >= ")
+            .push_bind(since.to_rfc3339());
     }
 }
 
@@ -466,19 +526,19 @@ impl StoragePort for SqliteStoragePort {
         self.fetch_event_by_id(event_id).await
     }
 
-    async fn list_by_topic(
-        &self,
-        topic_name: &str,
-        topic_key: Option<&str>,
-        after_seq: Option<i64>,
-        limit: usize,
-    ) -> Result<Vec<Event>> {
-        self.fetch_list_by_topic(topic_name, topic_key, after_seq, limit)
-            .await
+    async fn list_events(&self, query: &ListEventsQuery) -> Result<Vec<Event>> {
+        self.fetch_list_events(query).await
     }
 
-    async fn list_recent(&self, limit: usize) -> Result<Vec<Event>> {
-        self.fetch_list_recent(limit).await
+    async fn count_events(
+        &self,
+        topic_name: Option<&str>,
+        topic_key: Option<&str>,
+        since: Option<DateTime<Utc>>,
+    ) -> Result<Option<u64>> {
+        self.fetch_count(topic_name, topic_key, since)
+            .await
+            .map(Some)
     }
 
     async fn load_checkpoint(
@@ -531,6 +591,104 @@ impl StoragePort for SqliteStoragePort {
             .map_err(map_sqlx)?;
         Ok(row.map(|r| r.get::<i64, _>(0)))
     }
+
+    async fn reset_checkpoint(
+        &self,
+        subscription_name: &str,
+        topic_name: &str,
+        topic_key: Option<&str>,
+        last_seq: i64,
+    ) -> Result<()> {
+        let key = checkpoint_key(subscription_name, topic_name, topic_key);
+        sqlx::query(
+            "INSERT INTO checkpoints (checkpoint_key, last_seq) VALUES (?, ?)
+             ON CONFLICT(checkpoint_key) DO UPDATE SET last_seq = excluded.last_seq",
+        )
+        .bind(&key)
+        .bind(last_seq)
+        .execute(&self.pool)
+        .await
+        .map_err(map_sqlx)?;
+        Ok(())
+    }
+
+    async fn get_subscription_control(&self, subscription: &str) -> Result<SubscriptionControl> {
+        let row = sqlx::query(
+            "SELECT paused_by, paused_at FROM subscription_controls WHERE subscription = ?",
+        )
+        .bind(subscription)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(map_sqlx)?;
+        let pause = row
+            .map(|r| {
+                let paused_at: String = r.get(1);
+                let at = chrono::DateTime::parse_from_rfc3339(&paused_at)
+                    .map_err(|e| {
+                        PhotonError::persistence("sqlite: subscription_controls.paused_at", e)
+                    })?
+                    .with_timezone(&Utc);
+                Ok::<_, PhotonError>(SubscriptionPause { by: r.get(0), at })
+            })
+            .transpose()?;
+        let generation: Option<i64> = sqlx::query_scalar(
+            "SELECT generation FROM subscription_rewinds WHERE subscription = ?",
+        )
+        .bind(subscription)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(map_sqlx)?;
+        Ok(SubscriptionControl {
+            pause,
+            rewind_generation: generation.map_or(Ok(0), stored_generation)?,
+        })
+    }
+
+    async fn set_subscription_pause(
+        &self,
+        subscription: &str,
+        pause: Option<SubscriptionPause>,
+    ) -> Result<()> {
+        match pause {
+            Some(p) => sqlx::query(
+                "INSERT INTO subscription_controls (subscription, paused_by, paused_at)
+                 VALUES (?, ?, ?)
+                 ON CONFLICT(subscription) DO UPDATE
+                 SET paused_by = excluded.paused_by, paused_at = excluded.paused_at",
+            )
+            .bind(subscription)
+            .bind(p.by)
+            .bind(p.at.to_rfc3339())
+            .execute(&self.pool)
+            .await
+            .map_err(map_sqlx)?,
+            None => sqlx::query("DELETE FROM subscription_controls WHERE subscription = ?")
+                .bind(subscription)
+                .execute(&self.pool)
+                .await
+                .map_err(map_sqlx)?,
+        };
+        Ok(())
+    }
+
+    async fn bump_rewind_generation(&self, subscription: &str) -> Result<u64> {
+        let generation: i64 = sqlx::query_scalar(
+            "INSERT INTO subscription_rewinds (subscription, generation) VALUES (?, 1)
+             ON CONFLICT(subscription) DO UPDATE SET generation = generation + 1
+             RETURNING generation",
+        )
+        .bind(subscription)
+        .fetch_one(&self.pool)
+        .await
+        .map_err(map_sqlx)?;
+        stored_generation(generation)
+    }
+}
+
+/// A stored rewind generation; negative means the row is corrupt.
+fn stored_generation(generation: i64) -> Result<u64> {
+    u64::try_from(generation)
+        .map_err(|e| PhotonError::persistence("sqlite: subscription_rewinds.generation", e))
 }
 
 #[cfg(test)]

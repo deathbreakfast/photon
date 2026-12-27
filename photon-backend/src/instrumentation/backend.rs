@@ -4,13 +4,15 @@ use std::pin::Pin;
 use std::sync::Arc;
 
 use async_trait::async_trait;
+use chrono::{DateTime, Utc};
 use futures::stream::Stream;
 use serde_json::Value;
 
-use crate::backend::PhotonBackend;
+use crate::backend::{BackendCapabilities, PhotonBackend, SubscriptionControl, SubscriptionPause};
 use crate::error::Result;
 use crate::models::Event;
 use crate::registry::TopicRegistry;
+use crate::storage::ListEventsQuery;
 
 use super::metrics;
 
@@ -101,6 +103,25 @@ impl PhotonBackend for InstrumentedPhotonBackend {
         self.inner.list_recent(limit).await
     }
 
+    async fn list_events(&self, query: &ListEventsQuery) -> Result<Vec<Event>> {
+        self.inner.list_events(query).await
+    }
+
+    async fn count_by_topic(
+        &self,
+        topic_name: &str,
+        topic_key: Option<&str>,
+        since: Option<DateTime<Utc>>,
+    ) -> Result<Option<u64>> {
+        self.inner
+            .count_by_topic(topic_name, topic_key, since)
+            .await
+    }
+
+    async fn count_recent(&self, since: Option<DateTime<Utc>>) -> Result<Option<u64>> {
+        self.inner.count_recent(since).await
+    }
+
     fn registry(&self) -> &TopicRegistry {
         self.inner.registry()
     }
@@ -126,5 +147,41 @@ impl PhotonBackend for InstrumentedPhotonBackend {
         self.inner
             .set_checkpoint(subscription_name, topic_name, topic_key, last_seq)
             .await
+    }
+
+    fn capabilities(&self) -> BackendCapabilities {
+        self.inner.capabilities()
+    }
+
+    async fn head_seq(&self, topic_name: &str, topic_key: Option<&str>) -> Result<Option<i64>> {
+        self.inner.head_seq(topic_name, topic_key).await
+    }
+
+    async fn reset_checkpoint(
+        &self,
+        subscription_name: &str,
+        topic_name: &str,
+        topic_key: Option<&str>,
+        last_seq: i64,
+    ) -> Result<()> {
+        self.inner
+            .reset_checkpoint(subscription_name, topic_name, topic_key, last_seq)
+            .await
+    }
+
+    async fn get_subscription_control(&self, subscription: &str) -> Result<SubscriptionControl> {
+        self.inner.get_subscription_control(subscription).await
+    }
+
+    async fn set_subscription_pause(
+        &self,
+        subscription: &str,
+        pause: Option<SubscriptionPause>,
+    ) -> Result<()> {
+        self.inner.set_subscription_pause(subscription, pause).await
+    }
+
+    async fn bump_rewind_generation(&self, subscription: &str) -> Result<u64> {
+        self.inner.bump_rewind_generation(subscription).await
     }
 }

@@ -72,7 +72,7 @@ Photon is typed pub/sub over a persistent event log. You publish events to topic
 The glossary below names each concept and points to where it shows up in the API.
 
 - **Topic** — named stream of events (e.g. `orders.created`). Registered via `#[photon::topic]` and Quark inventory.
-- **Event** — one published record: payload, sequence, captured actor JSON, optional partition key.
+- **Event** — one published record: payload, sequence, captured actor JSON, optional partition key. `publish_on_as(&photon, &actor)` records the publisher's actor; `publish_on(&photon)` records an unattributed system actor.
 - **Subscription** — consumer on a topic; **ephemeral** (live stream) or **durable** (checkpointed replay after restart).
 - **Checkpoints** — durable subscriptions persist last delivered sequence per partition; coalesced flushes via [`StoragePort`](photon-backend/src/storage/port.rs).
 - **Keyed topics** — `keyed_by` on the macro; publish supplies partition key; subscribe can filter by key.

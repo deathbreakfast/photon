@@ -45,6 +45,7 @@ pub mod storage;
 
 pub use backend::{
     BackendCapabilities, BackendContext, EmbeddedBackend, GenericPhotonBackend, PhotonBackend,
+    SubscriptionControl, SubscriptionPause,
 };
 pub use broker_security::{BrokerTransportSecurity, ALLOW_INSECURE_BROKER_ENV};
 pub use consumer_group::{
@@ -55,7 +56,9 @@ pub use delivery_mode::{DeliveryMode, ShardConfig};
 pub use descriptor::TopicDescriptor;
 pub use error::{PhotonError, Result, SharedError};
 pub use event::{open_stored_event, seal_event_for_storage, TransportCrypto, ENVELOPE_JSON_KEY};
-pub use executor_services::ExecutorServices;
+pub use executor_services::{
+    ExecutorServices, HandlerHealth, HandlerStats, RetryState, SubscriptionSignals,
+};
 pub use group_subscribe::{merge_shard_streams, AbortOnDrop};
 pub use handler_ctx::HandlerCtx;
 pub use handler_descriptor::HandlerDescriptor;
@@ -79,6 +82,8 @@ pub use shard_router::{
     group_publish_storage_key, is_shard_storage_key, parse_shard_storage_key, routing_key,
     shard_id, shard_storage_key, SHARD_KEY_PREFIX,
 };
-pub use storage::{topic_filter_matches, InProcStoragePort, StorageCapabilities, StoragePort};
+pub use storage::{
+    topic_filter_matches, InProcStoragePort, ListEventsQuery, StorageCapabilities, StoragePort,
+};
 
 pub use quark::inventory;

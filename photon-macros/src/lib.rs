@@ -27,6 +27,66 @@ mod topic;
 /// | `keyed_by = "field"` | Partition key field on the struct |
 /// | `shards = N` | Virtual shard count for consumer groups |
 ///
+/// On struct fields:
+///
+/// | Field attribute | Purpose |
+/// |-----------------|---------|
+/// | `#[photon(personal)]` | Mark the field as personal data in the topic schema |
+///
+/// # Personal fields
+///
+/// `#[photon(personal)]` writes `"x-personal": true` on that property in the generated
+/// `schema_json`; [`TopicDescriptor::personal_fields`](https://docs.rs/uf-photon/latest/photon/struct.TopicDescriptor.html#method.personal_fields)
+/// lists the marked names. The Photon admin app masks those values on event pages until someone
+/// with access reveals them for a recorded reason. Photon stores and delivers the payload
+/// unchanged; masking happens in the app.
+///
+/// The mark lives on the declaration, so it is reviewed and versioned with the code. It uses the
+/// serialized name: `#[serde(rename = "…")]` on the field is honoured, and a personal field on a
+/// struct with `#[serde(rename_all)]` needs its own `rename`. Any other key inside
+/// `#[photon(...)]` is a compile error.
+///
+/// ```ignore
+/// use photon::topic;
+///
+/// #[topic(name = "accounts.signed_up", keyed_by = "account_id")]
+/// pub struct SignedUp {
+///     pub account_id: String,
+///     #[photon(personal)]
+///     pub email: String,
+/// }
+/// ```
+///
+/// # Generated methods
+///
+/// | Method | Envelope actor |
+/// |--------|----------------|
+/// | `publish_on(&photon)` / `publish()` | `{"System":{"operation":"photon_publish"}}` |
+/// | `publish_on_as(&photon, &actor)` / `publish_as(&actor)` | `actor`, serialized with `serde_json` |
+/// | `subscribe_on(&photon, opts)` / `subscribe(opts)` | typed stream of `Envelope<Self>` |
+///
+/// # Which publish to use
+///
+/// Use `publish_on_as` whenever the code that publishes runs as a known actor: a user's request,
+/// or a background job that started as that actor. Pass that same actor, never a substitute.
+/// Subscribers then rebuild the publisher's identity through the host's
+/// [`IdentityFactory`](https://docs.rs/uf-photon/latest/photon/trait.IdentityFactory.html), and
+/// live-update gates (in `photon-leptos`) can see who made the change. Photon doesn't depend on
+/// any particular actor type: anything that implements `serde::Serialize` works, including a
+/// `serde_json::Value` the host already holds.
+///
+/// Keep `publish_on` for work that really is unattributed system work, such as a scheduled job
+/// whose actor is the system from the start.
+///
+/// ```ignore
+/// # async fn demo(photon: &photon::Photon, session_actor: &impl serde::Serialize) -> photon::Result<()> {
+/// NoteEdited { note_id: "n-1".into() }
+///     .publish_on_as(photon, session_actor)
+///     .await?;
+/// # Ok(())
+/// # }
+/// ```
+///
 /// Full attribute reference: [`photon::config`](https://docs.rs/uf-photon/latest/photon/config/#photon-topic).
 /// Getting started: [Embedded](https://docs.rs/uf-photon/latest/photon/#embedded-one-binary).
 ///

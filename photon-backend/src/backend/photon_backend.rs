@@ -10,13 +10,38 @@
 use std::pin::Pin;
 
 use async_trait::async_trait;
+use chrono::{DateTime, Utc};
 use futures::stream::Stream;
 use serde_json::Value;
 
 use crate::backend::BackendCapabilities;
-use crate::error::Result;
+use crate::error::{PhotonError, Result};
 use crate::models::Event;
 use crate::registry::TopicRegistry;
+use crate::storage::ListEventsQuery;
+
+/// Stored control state for one subscription (durable name or consumer group id).
+///
+/// Stored by backends that report `supports_subscription_control`. The executor stops
+/// dispatching while `pause` is set, and drops its stream and resubscribes from the stored
+/// checkpoint when `rewind_generation` moves past the value it last saw.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SubscriptionControl {
+    /// Set while the subscription is paused.
+    pub pause: Option<SubscriptionPause>,
+    /// Bumped by every replay or skip that moved the subscription's checkpoints; `0` when none
+    /// has run.
+    pub rewind_generation: u64,
+}
+
+/// Who paused a subscription, and when.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SubscriptionPause {
+    /// Display label of whoever paused it (Photon does not resolve identity).
+    pub by: String,
+    /// When it was paused.
+    pub at: DateTime<Utc>,
+}
 
 /// Backend for publish/subscribe delivery and checkpoint persistence.
 ///
@@ -81,24 +106,66 @@ pub trait PhotonBackend: Send + Sync {
     /// - Returns `None` when unknown or truncated; see backend [`BackendCapabilities`].
     async fn get_event(&self, event_id: &str) -> Result<Option<Event>>;
 
-    /// Bounded page of events for one topic (ops browse).
+    /// Bounded, filtered page of events (ops browse).
+    ///
+    /// Same semantics as [`crate::storage::StoragePort::list_events`]; see
+    /// [`ListEventsQuery`] for filters, order and seq paging.
     ///
     /// Default returns empty when the adapter does not support listing.
+    async fn list_events(&self, _query: &ListEventsQuery) -> Result<Vec<Event>> {
+        Ok(Vec::new())
+    }
+
+    /// Bounded page of events for one topic (ops browse), oldest first.
+    ///
+    /// Default calls [`Self::list_events`].
     async fn list_by_topic(
         &self,
-        _topic_name: &str,
-        _topic_key: Option<&str>,
-        _after_seq: Option<i64>,
-        _limit: usize,
+        topic_name: &str,
+        topic_key: Option<&str>,
+        after_seq: Option<i64>,
+        limit: usize,
     ) -> Result<Vec<Event>> {
-        Ok(Vec::new())
+        self.list_events(&ListEventsQuery {
+            topic: Some(topic_name.to_owned()),
+            key: topic_key.map(str::to_owned),
+            after_seq,
+            limit,
+            ..ListEventsQuery::default()
+        })
+        .await
     }
 
     /// Bounded cross-topic page of newest events (ops browse).
     ///
-    /// Default returns empty when the adapter does not support listing.
-    async fn list_recent(&self, _limit: usize) -> Result<Vec<Event>> {
-        Ok(Vec::new())
+    /// Default calls [`Self::list_events`].
+    async fn list_recent(&self, limit: usize) -> Result<Vec<Event>> {
+        self.list_events(&ListEventsQuery {
+            newest_first: true,
+            limit,
+            ..ListEventsQuery::default()
+        })
+        .await
+    }
+
+    /// Count a topic's events, optionally for one partition key and since a time.
+    ///
+    /// Default returns `Ok(None)`: the adapter cannot count (see
+    /// [`BackendCapabilities::supports_count_events`]).
+    async fn count_by_topic(
+        &self,
+        _topic_name: &str,
+        _topic_key: Option<&str>,
+        _since: Option<DateTime<Utc>>,
+    ) -> Result<Option<u64>> {
+        Ok(None)
+    }
+
+    /// Count events across all topics, optionally since a time.
+    ///
+    /// Default returns `Ok(None)`: the adapter cannot count.
+    async fn count_recent(&self, _since: Option<DateTime<Utc>>) -> Result<Option<u64>> {
+        Ok(None)
     }
 
     /// Inventory-discovered topic descriptors.
@@ -134,5 +201,47 @@ pub trait PhotonBackend: Send + Sync {
     /// Default returns `None` when the adapter does not support it.
     async fn head_seq(&self, _topic_name: &str, _topic_key: Option<&str>) -> Result<Option<i64>> {
         Ok(None)
+    }
+
+    /// Overwrite a checkpoint, moving it backward if needed (replay).
+    ///
+    /// # Contract
+    ///
+    /// - Unlike [`Self::set_checkpoint`], the stored value becomes exactly `last_seq`.
+    /// - Default returns [`PhotonError::Unsupported`].
+    async fn reset_checkpoint(
+        &self,
+        _subscription_name: &str,
+        _topic_name: &str,
+        _topic_key: Option<&str>,
+        _last_seq: i64,
+    ) -> Result<()> {
+        Err(PhotonError::Unsupported("reset_checkpoint".into()))
+    }
+
+    /// Load the control state for a subscription; the default value when nothing is stored.
+    ///
+    /// Default returns [`PhotonError::Unsupported`]; see `supports_subscription_control`.
+    async fn get_subscription_control(&self, _subscription: &str) -> Result<SubscriptionControl> {
+        Err(PhotonError::Unsupported("subscription control".into()))
+    }
+
+    /// Store (`Some`) or clear (`None`) the pause for a subscription, keeping its rewind
+    /// generation.
+    ///
+    /// Default returns [`PhotonError::Unsupported`]; see `supports_subscription_control`.
+    async fn set_subscription_pause(
+        &self,
+        _subscription: &str,
+        _pause: Option<SubscriptionPause>,
+    ) -> Result<()> {
+        Err(PhotonError::Unsupported("subscription control".into()))
+    }
+
+    /// Atomically increment a subscription's rewind generation and return the new value.
+    ///
+    /// Default returns [`PhotonError::Unsupported`]; see `supports_subscription_control`.
+    async fn bump_rewind_generation(&self, _subscription: &str) -> Result<u64> {
+        Err(PhotonError::Unsupported("subscription control".into()))
     }
 }

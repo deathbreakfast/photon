@@ -10,16 +10,18 @@ pub use photon_backend::{
     map_broker_connect_err, models, redact_credentials_in_text, redact_endpoint, registry,
     sanitize_error_message, shard_router, storage, BackendCapabilities, BackendContext,
     BrokerTransportSecurity, DeliveryMode, EmbeddedBackend, Envelope, Event, GenericPhotonBackend,
-    GroupOpts, HandlerCtx, HandlerDescriptor, HandlerRegistry, InProcStoragePort, PhotonBackend,
-    PhotonError, Result, ShardConfig, StoragePort, SubscribeOpts, Subscription, SubscriptionHandle,
-    SubscriptionMode, TopicDescriptor, TopicMetadata, TopicRegistry, TransportCrypto,
-    ALLOW_INSECURE_BROKER_ENV, MAX_ERROR_MESSAGE_CHARS,
+    GroupOpts, HandlerCtx, HandlerDescriptor, HandlerRegistry, InProcStoragePort, ListEventsQuery,
+    PhotonBackend, PhotonError, Result, ShardConfig, StoragePort, SubscribeOpts, Subscription,
+    SubscriptionHandle, SubscriptionMode, TopicDescriptor, TopicMetadata, TopicRegistry,
+    TransportCrypto, ALLOW_INSECURE_BROKER_ENV, MAX_ERROR_MESSAGE_CHARS,
 };
 
 pub use photon_runtime::{
     collect_admin_snapshot, configure, default, resolve_photon_remote_base_url,
-    runtime as runtime_parts, AdminBackendSummary, AdminCheckpointSummary, AdminHandlerSummary,
-    AdminSnapshot, AdminTopicSummary, Photon, PhotonBuilder, PhotonRuntimeState,
+    runtime as runtime_parts, AdminBackendSummary, AdminCheckpointSummary, AdminHandlerHealth,
+    AdminHandlerSummary, AdminPaused, AdminRetrying, AdminSnapshot, AdminTopicSummary, DlqRecord,
+    Photon, PhotonBuilder, PhotonRuntimeState, ReplayFrom, ReplayPreview, SubscriptionControl,
+    SubscriptionPause,
 };
 
 pub use photon_telemetry::{install_ops_log, ops_log, ConsoleOpsLog, NoOpsLog, OpsLog};
