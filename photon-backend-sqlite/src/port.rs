@@ -19,10 +19,14 @@ use photon_backend::models::Event;
 use photon_backend::{
     open_stored_event, seal_event_for_storage, topic_filter_matches, ListEventsQuery, PhotonError,
     Result, StorageCapabilities, StoragePort, SubscriptionControl, SubscriptionPause,
-    TransportCrypto,
+    TopicPartition, TransportCrypto,
 };
 
 use crate::config::sqlite_path_from_env;
+
+/// Rows removed per `DELETE` in [`SqliteStoragePort::truncate_before`]. Each batch is its own
+/// statement, so the write lock is released between batches and appends can interleave.
+const TRUNCATE_BATCH_ROWS: i64 = 5_000;
 
 fn partition_key(topic_name: &str, topic_key: Option<&str>) -> String {
     format!("{}:{}", topic_name, topic_key.unwrap_or("__null__"))
@@ -165,6 +169,15 @@ impl SqliteStoragePort {
             .execute(pool)
             .await
             .map_err(map_sqlx)?;
+
+        // Max-age retention looks up the first seq at or after a cutoff per partition.
+        sqlx::query(
+            "CREATE INDEX IF NOT EXISTS idx_events_partition_created
+             ON events(topic_name, topic_key, created_at)",
+        )
+        .execute(pool)
+        .await
+        .map_err(map_sqlx)?;
 
         sqlx::query(
             "CREATE TABLE IF NOT EXISTS checkpoints (
@@ -575,6 +588,75 @@ impl StoragePort for SqliteStoragePort {
         .await
         .map_err(map_sqlx)?;
         Ok(())
+    }
+
+    async fn truncate_before(
+        &self,
+        topic_name: &str,
+        topic_key: Option<&str>,
+        truncate_bound: i64,
+    ) -> Result<u64> {
+        let mut removed = 0u64;
+        loop {
+            let batch = sqlx::query(
+                "DELETE FROM events WHERE rowid IN (
+                     SELECT rowid FROM events
+                     WHERE topic_name = ? AND topic_key IS ? AND seq < ?
+                     LIMIT ?
+                 )",
+            )
+            .bind(topic_name)
+            .bind(topic_key)
+            .bind(truncate_bound)
+            .bind(TRUNCATE_BATCH_ROWS)
+            .execute(&self.pool)
+            .await
+            .map_err(map_sqlx)?
+            .rows_affected();
+            removed += batch;
+            if batch < u64::try_from(TRUNCATE_BATCH_ROWS).unwrap_or(u64::MAX) {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        if removed > 0 {
+            self.events.retain(|_, ev| {
+                !(ev.topic_name == topic_name
+                    && ev.topic_key.as_deref() == topic_key
+                    && ev.seq < truncate_bound)
+            });
+        }
+        Ok(removed)
+    }
+
+    async fn first_seq_at_or_after(
+        &self,
+        topic_name: &str,
+        topic_key: Option<&str>,
+        cutoff: DateTime<Utc>,
+    ) -> Result<Option<i64>> {
+        // Same `to_rfc3339()` text format as `created_at`; see `push_event_filters`.
+        sqlx::query_scalar::<_, Option<i64>>(
+            "SELECT MIN(seq) FROM events
+             WHERE topic_name = ? AND topic_key IS ? AND created_at >= ?",
+        )
+        .bind(topic_name)
+        .bind(topic_key)
+        .bind(cutoff.to_rfc3339())
+        .fetch_one(&self.pool)
+        .await
+        .map_err(map_sqlx)
+    }
+
+    async fn list_partitions(&self) -> Result<Vec<TopicPartition>> {
+        let rows = sqlx::query("SELECT DISTINCT topic_name, topic_key FROM events")
+            .fetch_all(&self.pool)
+            .await
+            .map_err(map_sqlx)?;
+        Ok(rows
+            .iter()
+            .map(|r| TopicPartition::new(r.get::<String, _>(0), r.get::<Option<String>, _>(1)))
+            .collect())
     }
 
     async fn delivery_seq_pin(&self, topic_name: &str, topic_key: Option<&str>) -> Option<i64> {

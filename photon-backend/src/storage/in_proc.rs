@@ -24,6 +24,7 @@ use crate::backend::{SubscriptionControl, SubscriptionPause};
 use crate::error::Result;
 use crate::event::{open_stored_event, seal_event_for_storage, TransportCrypto};
 use crate::models::Event;
+use crate::retention::TopicPartition;
 
 const DEFAULT_REPLAY_BUFFER_SIZE: usize = 1000;
 
@@ -347,6 +348,28 @@ impl StoragePort for InProcStoragePort {
     async fn delivery_seq_pin(&self, topic_name: &str, topic_key: Option<&str>) -> Option<i64> {
         let key = partition_key(topic_name, topic_key);
         self.delivery_pins.get(&key).map(|v| *v)
+    }
+
+    async fn first_seq_at_or_after(
+        &self,
+        topic_name: &str,
+        topic_key: Option<&str>,
+        cutoff: DateTime<Utc>,
+    ) -> Result<Option<i64>> {
+        let key = replay_key(topic_name, topic_key);
+        let buf = self.replay_buffer.read().await;
+        Ok(buf
+            .get(&key)
+            .and_then(|queue| queue.iter().find(|e| e.created_at >= cutoff).map(|e| e.seq)))
+    }
+
+    async fn list_partitions(&self) -> Result<Vec<TopicPartition>> {
+        let buf = self.replay_buffer.read().await;
+        Ok(buf
+            .values()
+            .filter_map(VecDeque::front)
+            .map(|e| TopicPartition::new(e.topic_name.clone(), e.topic_key.clone()))
+            .collect())
     }
 
     async fn head_seq(&self, topic_name: &str, topic_key: Option<&str>) -> Result<Option<i64>> {

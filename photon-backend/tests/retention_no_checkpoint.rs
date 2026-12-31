@@ -34,6 +34,7 @@ async fn sweep_without_checkpoint_does_not_truncate() {
         Arc::clone(&port),
         RetentionPolicy {
             sweep_interval_ms: 0,
+            max_age_secs: None,
             ..RetentionPolicy::default()
         },
         None,

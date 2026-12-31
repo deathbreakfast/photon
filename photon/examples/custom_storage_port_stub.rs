@@ -135,6 +135,21 @@ impl StoragePort for AuditingStoragePort {
             .await
     }
 
+    async fn first_seq_at_or_after(
+        &self,
+        topic_name: &str,
+        topic_key: Option<&str>,
+        cutoff: DateTime<Utc>,
+    ) -> Result<Option<i64>> {
+        self.inner
+            .first_seq_at_or_after(topic_name, topic_key, cutoff)
+            .await
+    }
+
+    async fn list_partitions(&self) -> Result<Vec<photon::retention::TopicPartition>> {
+        self.inner.list_partitions().await
+    }
+
     async fn delivery_seq_pin(&self, topic_name: &str, topic_key: Option<&str>) -> Option<i64> {
         self.inner.delivery_seq_pin(topic_name, topic_key).await
     }
