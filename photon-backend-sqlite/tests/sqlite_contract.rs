@@ -269,13 +269,15 @@ async fn sqlite_sustained_checkpoint_commits_at_pd2_floor() {
         let port = Arc::clone(&port);
         let topic = topic.clone();
         joins.spawn(async move {
+            let mut done = 0i64;
             for seq in 1..=COMMITS_PER_SUB {
                 port.commit_checkpoint(&format!("sub-{sub}"), &topic, None, seq)
                     .await
                     .expect("checkpoint");
+                done += 1;
                 tokio::time::sleep(Duration::from_millis(15)).await;
             }
-            COMMITS_PER_SUB
+            done
         });
     }
     let mut total = 0i64;
