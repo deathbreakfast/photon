@@ -1,7 +1,7 @@
 # Single-node Fluvio lab (SC + SPU). Client connects to SC on localhost:9103.
 services:
   sc:
-    image: infinyon/fluvio:stable
+    image: infinyon/fluvio:${FLUVIO_VERSION:-0.18.1}
     container_name: photon-fluvio-sc
     hostname: sc
     ports:
@@ -13,7 +13,7 @@ services:
       - fluvio-metadata:/fluvio/metadata
 
   spu:
-    image: infinyon/fluvio:stable
+    image: infinyon/fluvio:${FLUVIO_VERSION:-0.18.1}
     container_name: photon-fluvio-spu
     hostname: spu
     ports:
