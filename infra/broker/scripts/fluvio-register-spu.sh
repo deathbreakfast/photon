@@ -2,6 +2,11 @@
 # Register SPU 5001 with the local Fluvio SC (requires fluvio CLI on PATH).
 set -euo pipefail
 
+# Pinned so the install never resolves "latest" from GitHub; keep in step with
+# the infinyon/fluvio image tag in docker-compose.fluvio.yml.
+FLUVIO_VERSION="${FLUVIO_VERSION:-0.18.1}"
+FVM_VERSION="${FVM_VERSION:-v${FLUVIO_VERSION}}"
+
 ensure_fluvio_cli() {
   if command -v fluvio >/dev/null 2>&1; then
     return 0
@@ -11,7 +16,7 @@ ensure_fluvio_cli() {
   local attempt
   for attempt in 1 2 3 4 5; do
     if curl -fsS https://raw.githubusercontent.com/fluvio-community/fluvio/master/install.sh \
-      | FVM_VERSION=dev bash; then
+      | FLUVIO_VERSION="${FLUVIO_VERSION}" FVM_VERSION="${FVM_VERSION}" bash; then
       # shellcheck disable=SC1091
       source "$HOME/.fvm/env" 2>/dev/null || true
       export PATH="${HOME}/.fluvio/bin:${HOME}/.fvm/bin:${PATH}"

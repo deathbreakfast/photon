@@ -77,4 +77,6 @@ cargo test -p photon-e2e --features fluvio -- --ignored
 cargo test -p photon-backend-fluvio --test fluvio_contract -- --ignored --test-threads=1
 ```
 
+The lab pins Fluvio to 0.18.1 for both the server image and the CLI that `fluvio-register-spu.sh` installs. Set `FLUVIO_VERSION` to try another release, and change the default in the script and `docker-compose.fluvio.yml` together.
+
 AWS smoke gate (t3.medium) and multi-EC2 fleet validation run on AWS (operator campaign). Local compose is for smoke only. Authoritative PF*/PB5 runs use separate EC2 NATS hosts; PB4 ratio is informational. Run fleet validation in-VPC (private IPs) from the bench or broker host.
