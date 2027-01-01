@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
 use futures::StreamExt;
 use photon_backend::{ListEventsQuery, StoragePort};
 use photon_backend_sqlite::SqliteStoragePort;
+use serial_test::serial;
 use sqlx::Row;
 use tempfile::NamedTempFile;
 use tokio::task::JoinSet;
@@ -257,6 +258,7 @@ async fn sqlite_file_uses_wal_journal() {
 /// (~50/s overall). The test asserts that every commit succeeds and lands, not how
 /// fast a shared runner manages it; the elapsed ceiling only catches a stall.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial(sqlite_write_load)]
 async fn sqlite_sustained_checkpoint_commits_at_pd2_floor() {
     const SUBS: u32 = 4;
     const COMMITS_PER_SUB: i64 = 375;
@@ -659,6 +661,7 @@ async fn sqlite_dlq_record_pins_its_seq_past_max_age() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial(sqlite_write_load)]
 async fn sqlite_truncate_before_batches_100k_rows_without_blocking_appends() {
     const ROWS: i64 = 100_000;
     let (port, file) = open_temp_port().await;
@@ -669,23 +672,19 @@ async fn sqlite_truncate_before_batches_100k_rows_without_blocking_appends() {
     let pool = sqlx::SqlitePool::connect(&format!("sqlite://{path}"))
         .await
         .expect("open raw sqlite");
-    let created_at = two_days_ago().to_rfc3339();
-    let mut tx = pool.begin().await.expect("begin");
-    for seq in 1..=ROWS {
-        sqlx::query(
-            "INSERT INTO events
-             (event_id, topic_name, topic_key, seq, actor_json, payload_json, created_at)
-             VALUES (?, ?, NULL, ?, '{}', '{}', ?)",
-        )
-        .bind(uuid::Uuid::new_v4().to_string())
-        .bind(topic)
-        .bind(seq)
-        .bind(&created_at)
-        .execute(&mut *tx)
-        .await
-        .expect("bulk insert");
-    }
-    tx.commit().await.expect("commit");
+    // One statement for the whole load keeps the setup cheap next to the other tests.
+    sqlx::query(
+        "WITH RECURSIVE n(seq) AS (SELECT 1 UNION ALL SELECT seq + 1 FROM n WHERE seq < ?)
+         INSERT INTO events
+         (event_id, topic_name, topic_key, seq, actor_json, payload_json, created_at)
+         SELECT 'bulk-' || seq, ?, NULL, seq, '{}', '{}', ? FROM n",
+    )
+    .bind(ROWS)
+    .bind(topic)
+    .bind(two_days_ago().to_rfc3339())
+    .execute(&pool)
+    .await
+    .expect("bulk insert");
     pool.close().await;
 
     let truncating = {

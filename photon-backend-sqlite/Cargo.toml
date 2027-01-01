@@ -26,6 +26,7 @@ uuid = { workspace = true }
 [dev-dependencies]
 futures = "0.3"
 serde_json = { workspace = true }
+serial_test = "3"
 tempfile = { workspace = true }
 tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }
 uuid = { workspace = true }
