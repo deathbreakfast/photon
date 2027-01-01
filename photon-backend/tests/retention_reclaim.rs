@@ -219,11 +219,11 @@ async fn delivery_pin_without_checkpoint_does_not_truncate() {
 
     let topic = "test.retention.delivery_only";
     let port = mem_port();
-    append_n(&port, topic, Some("shard-0"), 10).await;
 
-    // A live reader (like a consumer group member replaying from the start) sets a delivery pin
-    // but commits no checkpoint.
-    let mut stream = port.subscribe(topic.into(), Some("shard-0".into()), Some(0));
+    // A live reader (like a consumer group member) sets a delivery pin but commits no
+    // checkpoint. In-proc pins on live delivery, so subscribe before appending.
+    let mut stream = port.subscribe(topic.into(), Some("shard-0".into()), None);
+    append_n(&port, topic, Some("shard-0"), 10).await;
     for _ in 0..10 {
         tokio::time::timeout(std::time::Duration::from_secs(5), stream.next())
             .await
