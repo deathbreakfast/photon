@@ -67,7 +67,8 @@ pub struct WatermarkContext<'a> {
 /// Watermarks for one partition, as computed by [`compute_watermarks`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Watermarks {
-    /// Lowest pin across checkpoints, pending checkpoints, delivery, DLQ and hook pins.
+    /// Lowest pin across checkpoints, pending checkpoints, delivery, DLQ and hook pins; `None`
+    /// when the partition has no durable or pending checkpoint.
     pub checkpoint_safe: Option<i64>,
     /// First seq newer than the max age (`head + 1` when every event is older).
     pub ttl_keep_from: Option<i64>,
@@ -97,7 +98,6 @@ pub async fn compute_watermarks(
             .await
             .filter(|&s| s > 0),
     );
-    pins.push(ctx.port.delivery_seq_pin(topic, topic_key).await);
 
     let mut hard_pins: Vec<Option<i64>> = Vec::new();
     if ctx.policy.pin_dlq {
@@ -108,7 +108,16 @@ pub async fn compute_watermarks(
     }
 
     let hard_floor = min_seq_pins(hard_pins.iter().copied());
-    let checkpoint_safe = min_seq_pins(pins.into_iter().chain(hard_pins));
+    // Only a durable or pending checkpoint makes a partition reclaimable by seq. A delivery pin is
+    // a live reader's position, and DLQ and hook pins are floors: they lower the bound but never
+    // set one on their own (a group member replaying from the start has no checkpoint).
+    let has_checkpoint = pins.iter().any(Option::is_some);
+    pins.push(ctx.port.delivery_seq_pin(topic, topic_key).await);
+    let checkpoint_safe = if has_checkpoint {
+        min_seq_pins(pins.into_iter().chain(hard_pins))
+    } else {
+        None
+    };
 
     let ttl_keep_from = match ctx.policy.max_age_secs {
         Some(max_age) => ttl_keep_from_seq(ctx.port.as_ref(), topic, topic_key, max_age).await?,

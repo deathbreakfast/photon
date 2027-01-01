@@ -211,3 +211,38 @@ async fn dlq_record_pins_its_seq_past_max_age() {
 
     assert_eq!(seqs(&port, TOPIC, None).await, vec![3, 4, 5, 6]);
 }
+
+#[tokio::test]
+#[serial]
+async fn delivery_pin_without_checkpoint_does_not_truncate() {
+    use futures::StreamExt;
+
+    let topic = "test.retention.delivery_only";
+    let port = mem_port();
+    append_n(&port, topic, Some("shard-0"), 10).await;
+
+    // A live reader (like a consumer group member replaying from the start) sets a delivery pin
+    // but commits no checkpoint.
+    let mut stream = port.subscribe(topic.into(), Some("shard-0".into()), Some(0));
+    for _ in 0..10 {
+        tokio::time::timeout(std::time::Duration::from_secs(5), stream.next())
+            .await
+            .expect("delivery timeout")
+            .expect("stream ended")
+            .expect("event");
+    }
+    drop(stream);
+    assert_eq!(
+        port.delivery_seq_pin(topic, Some("shard-0")).await,
+        Some(10)
+    );
+
+    let reports = services(&port, None, Vec::new())
+        .retention_reclaimer
+        .sweep_all()
+        .await
+        .expect("sweep");
+
+    assert_eq!(reports.iter().map(|r| r.removed).sum::<u64>(), 0);
+    assert_eq!(seqs(&port, topic, Some("shard-0")).await.len(), 10);
+}
