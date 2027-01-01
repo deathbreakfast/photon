@@ -531,6 +531,12 @@ async fn consume_stream(
                         return PassEnd::Stop;
                     }
                     Err(PhotonError::StreamItem { context, event_id, seq, source }) => {
+                        // Either way the item counts as a failed delivery in the handler's stats.
+                        services.stats.record_failure(
+                            handler.registry_key,
+                            &format!("{context} {source}"),
+                            Utc::now(),
+                        );
                         match (event_id, seq) {
                             (Some(event_id), Some(seq)) => {
                                 tracing::error!(
@@ -554,6 +560,11 @@ async fn consume_stream(
                                     },
                                 );
                             }
+                            // Without both an event id and a seq the item can't be dead-lettered
+                            // or replayed, and there is no position to hold the checkpoint at:
+                            // pinning it would stall the subscription on this item for good, with
+                            // nothing an operator could skip. So the checkpoint moves on with the
+                            // next good event (a gap), and the failure shows in the handler's stats.
                             (_, seq) => tracing::error!(
                                 topic = topic,
                                 subscription = subscription,
@@ -975,6 +986,15 @@ mod tests {
             let (_, got) = run(&c, vec![Err(bad), Ok(event("exec.unit.noid", 1))]).await;
             assert_eq!(got, vec![1]);
             assert!(c.services.dlq.is_empty());
+            let health = c
+                .services
+                .stats
+                .snapshot(c.handler.registry_key, Utc::now());
+            assert_eq!(health.failures_24h, 1);
+            assert!(health
+                .last_error
+                .as_deref()
+                .is_some_and(|e| e.contains("garbage")));
         }
 
         #[tokio::test]

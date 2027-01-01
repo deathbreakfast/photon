@@ -22,7 +22,16 @@ pub enum StreamFault {
         /// Events delivered before the bad item.
         after: usize,
     },
+    /// After `after` events, yield one [`PhotonError::StreamItem`] with no event id and no seq
+    /// (an item that could not be decoded at all) and keep the stream alive.
+    UndecodableAfter {
+        /// Events delivered before the undecodable item.
+        after: usize,
+    },
     /// End the stream after `after` events, as a dropped connection would.
+    ///
+    /// The executor resubscribes from the stored checkpoint; `photon-e2e`'s
+    /// `stream_resubscribe` test covers it.
     EndAfter {
         /// Events delivered before the stream ends.
         after: usize,
@@ -73,6 +82,28 @@ impl FaultyBackend {
     }
 }
 
+/// Yield `inner`, with one [`PhotonError::StreamItem`] carrying `event_id` and `seq` after
+/// item number `after`.
+fn inject_after(
+    inner: Pin<Box<dyn Stream<Item = Result<Event>> + Send>>,
+    after: usize,
+    event_id: Option<String>,
+    seq: Option<i64>,
+) -> Pin<Box<dyn Stream<Item = Result<Event>> + Send>> {
+    Box::pin(inner.enumerate().flat_map(move |(i, item)| {
+        let mut items = vec![item];
+        if i + 1 == after {
+            items.push(Err(PhotonError::stream_item(
+                "injected bad item:",
+                event_id.clone(),
+                seq,
+                "corrupt payload",
+            )));
+        }
+        futures::stream::iter(items)
+    }))
+}
+
 #[async_trait::async_trait]
 impl PhotonBackend for FaultyBackend {
     fn telemetry_label(&self) -> &'static str {
@@ -110,20 +141,13 @@ impl PhotonBackend for FaultyBackend {
         }
         match self.fault {
             StreamFault::EndAfter { after } => Box::pin(inner.take(after)),
-            StreamFault::BadItemAfter { after } => {
-                Box::pin(inner.enumerate().flat_map(move |(i, item)| {
-                    let mut items = vec![item];
-                    if i + 1 == after {
-                        items.push(Err(PhotonError::stream_item(
-                            "injected bad item:",
-                            Some(BAD_ITEM_EVENT_ID.into()),
-                            Some(BAD_ITEM_SEQ),
-                            "corrupt payload",
-                        )));
-                    }
-                    futures::stream::iter(items)
-                }))
-            }
+            StreamFault::BadItemAfter { after } => inject_after(
+                inner,
+                after,
+                Some(BAD_ITEM_EVENT_ID.into()),
+                Some(BAD_ITEM_SEQ),
+            ),
+            StreamFault::UndecodableAfter { after } => inject_after(inner, after, None, None),
         }
     }
 
