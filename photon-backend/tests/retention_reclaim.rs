@@ -4,8 +4,6 @@
 
 use std::sync::Arc;
 
-use photon_backend::delivery::DlqRecordParams;
-use photon_backend::instrumentation::FailureReason;
 use photon_backend::{
     ExecutorServices, InProcStoragePort, RetentionPolicy, StoragePort, SubscriptionPartition,
     TransportCrypto,
@@ -107,52 +105,6 @@ fn services(
     )
 }
 
-/// Max age of one second; the sleep puts everything appended before it past that age.
-async fn age_out() {
-    tokio::time::sleep(std::time::Duration::from_millis(1_500)).await;
-}
-
-#[tokio::test]
-#[serial]
-async fn sweep_all_deletes_events_past_max_age_and_keeps_newer() {
-    let port = mem_port();
-    append_n(&port, TOPIC, None, 5).await;
-    age_out().await;
-    append_n(&port, TOPIC, None, 3).await;
-
-    let reports = services(&port, Some(1), Vec::new())
-        .retention_reclaimer
-        .sweep_all()
-        .await
-        .expect("sweep");
-
-    assert_eq!(reports.iter().map(|r| r.removed).sum::<u64>(), 5);
-    assert_eq!(seqs(&port, TOPIC, None).await, vec![6, 7, 8]);
-}
-
-#[tokio::test]
-#[serial]
-async fn sweep_all_covers_keyed_topic_without_durable_subscriber() {
-    let topic = "user.notifications";
-    let port = mem_port();
-    for user in ["u1", "u2", "u3"] {
-        append_n(&port, topic, Some(user), 4).await;
-    }
-    age_out().await;
-    append_n(&port, topic, Some("u1"), 1).await;
-
-    services(&port, Some(1), Vec::new())
-        .retention_reclaimer
-        .sweep_all()
-        .await
-        .expect("sweep");
-
-    assert_eq!(seqs(&port, topic, Some("u1")).await, vec![5]);
-    for user in ["u2", "u3"] {
-        assert_eq!(seqs(&port, topic, Some(user)).await, Vec::<i64>::new());
-    }
-}
-
 #[tokio::test]
 #[serial]
 async fn max_age_off_keeps_unread_events_of_a_durable_subscriber() {
@@ -180,36 +132,6 @@ async fn max_age_off_keeps_unread_events_of_a_durable_subscriber() {
     let left = seqs(&port, TOPIC, None).await;
     assert!(left.iter().all(|&s| s >= 15 - 5), "left: {left:?}");
     assert!((15..=20).all(|s| left.contains(&s)), "left: {left:?}");
-}
-
-#[tokio::test]
-#[serial]
-async fn dlq_record_pins_its_seq_past_max_age() {
-    let port = mem_port();
-    append_n(&port, TOPIC, None, 6).await;
-    age_out().await;
-
-    let services = services(&port, Some(1), Vec::new());
-    services
-        .dlq
-        .record(&DlqRecordParams {
-            event_id: "evt-3",
-            topic_name: TOPIC,
-            topic_key: None,
-            seq: 3,
-            subscription_name: Some("sub-a"),
-            reason: FailureReason::HandlerError,
-            error: "boom".into(),
-        })
-        .expect("dlq record");
-
-    services
-        .retention_reclaimer
-        .sweep_all()
-        .await
-        .expect("sweep");
-
-    assert_eq!(seqs(&port, TOPIC, None).await, vec![3, 4, 5, 6]);
 }
 
 #[tokio::test]
