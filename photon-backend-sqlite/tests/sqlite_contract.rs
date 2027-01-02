@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
 use futures::StreamExt;
 use photon_backend::{ListEventsQuery, StoragePort};
 use photon_backend_sqlite::SqliteStoragePort;
+use serial_test::serial;
 use sqlx::Row;
 use tempfile::NamedTempFile;
 use tokio::task::JoinSet;
@@ -257,6 +258,7 @@ async fn sqlite_file_uses_wal_journal() {
 /// (~50/s overall). The test asserts that every commit succeeds and lands, not how
 /// fast a shared runner manages it; the elapsed ceiling only catches a stall.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial(sqlite_write_load)]
 async fn sqlite_sustained_checkpoint_commits_at_pd2_floor() {
     const SUBS: u32 = 4;
     const COMMITS_PER_SUB: i64 = 375;
@@ -484,5 +486,246 @@ async fn sqlite_rewind_generation_survives_pause_and_reopen() {
             .unwrap()
             .rewind_generation,
         0
+    );
+}
+
+// --- Retention -------------------------------------------------------------------------------
+
+/// Executor services over a SQLite port with manual sweeps and an explicit policy.
+fn retention_services(
+    port: &Arc<SqliteStoragePort>,
+    max_age_secs: Option<u64>,
+    extra_subscriptions: Vec<photon_backend::SubscriptionPartition>,
+) -> photon_backend::ExecutorServices {
+    photon_backend::ExecutorServices::new(
+        Arc::clone(port) as Arc<dyn StoragePort>,
+        photon_backend::RetentionPolicy {
+            max_age_secs,
+            pin_dlq: true,
+            sweep_interval_ms: 0,
+            extra_subscriptions,
+        },
+        None,
+    )
+}
+
+fn two_days_ago() -> chrono::DateTime<chrono::Utc> {
+    chrono::Utc::now() - chrono::Duration::days(2)
+}
+
+fn topic_query(topic: &str, key: Option<&str>) -> ListEventsQuery {
+    ListEventsQuery {
+        topic: Some(topic.to_owned()),
+        key: key.map(str::to_owned),
+        limit: 1_000,
+        ..ListEventsQuery::default()
+    }
+}
+
+#[tokio::test]
+async fn sqlite_sweep_all_deletes_events_past_max_age_and_keeps_newer() {
+    let (port, file) = open_temp_port().await;
+    let port = Arc::new(port);
+    let topic = "test.retention.max_age";
+
+    append_n(&port, topic, None, 5).await;
+    stamp(&file, topic, two_days_ago()).await;
+    let old = port
+        .list_events(&topic_query(topic, None))
+        .await
+        .expect("list old");
+    append_n(&port, topic, None, 3).await;
+
+    let services = retention_services(&port, Some(86_400), Vec::new());
+    let reports = services
+        .retention_reclaimer
+        .sweep_all()
+        .await
+        .expect("sweep");
+
+    assert_eq!(reports.iter().map(|r| r.removed).sum::<u64>(), 5);
+    assert_eq!(seqs(&port, &topic_query(topic, None)).await, vec![6, 7, 8]);
+    assert!(port
+        .get_event(&old[0].event_id)
+        .await
+        .expect("get_event")
+        .is_none());
+    // Counters are untouched: the next append continues the sequence.
+    assert_eq!(port.head_seq(topic, None).await.expect("head"), Some(8));
+}
+
+#[tokio::test]
+async fn sqlite_sweep_all_covers_keyed_topic_without_durable_subscriber() {
+    let (port, file) = open_temp_port().await;
+    let port = Arc::new(port);
+    let topic = "user.notifications";
+    for user in ["u1", "u2", "u3"] {
+        append_n(&port, topic, Some(user), 4).await;
+    }
+    stamp(&file, topic, two_days_ago()).await;
+    append_n(&port, topic, Some("u1"), 1).await;
+
+    let services = retention_services(&port, Some(86_400), Vec::new());
+    services
+        .retention_reclaimer
+        .sweep_all()
+        .await
+        .expect("sweep");
+
+    assert_eq!(seqs(&port, &topic_query(topic, Some("u1"))).await, vec![5]);
+    for user in ["u2", "u3"] {
+        assert_eq!(
+            seqs(&port, &topic_query(topic, Some(user))).await,
+            Vec::<i64>::new()
+        );
+    }
+    assert!(port
+        .list_partitions()
+        .await
+        .expect("partitions")
+        .iter()
+        .all(|p| p.topic_key.as_deref() == Some("u1")));
+}
+
+#[tokio::test]
+async fn sqlite_max_age_off_keeps_unread_events_of_a_durable_subscriber() {
+    let (port, file) = open_temp_port().await;
+    let port = Arc::new(port);
+    let topic = "test.retention.seq_only";
+    append_n(&port, topic, None, 20).await;
+    stamp(&file, topic, two_days_ago()).await;
+    port.commit_checkpoint("sub-a", topic, None, 15)
+        .await
+        .expect("checkpoint");
+
+    let services = retention_services(
+        &port,
+        None,
+        vec![photon_backend::SubscriptionPartition {
+            subscription_name: "sub-a".into(),
+            topic_name: topic.into(),
+            topic_key: None,
+        }],
+    );
+    services
+        .retention_reclaimer
+        .sweep_all()
+        .await
+        .expect("sweep");
+
+    let left = seqs(&port, &topic_query(topic, None)).await;
+    // Below checkpoint minus `PHOTON_TRANSPORT_RETAIN_SEQ` (default 5) is gone.
+    assert!(left.iter().all(|&s| s >= 15 - 5), "left: {left:?}");
+    assert!((15..=20).all(|s| left.contains(&s)), "left: {left:?}");
+}
+
+#[tokio::test]
+async fn sqlite_dlq_record_pins_its_seq_past_max_age() {
+    let (port, file) = open_temp_port().await;
+    let port = Arc::new(port);
+    let topic = "test.retention.dlq_pin";
+    append_n(&port, topic, None, 6).await;
+    stamp(&file, topic, two_days_ago()).await;
+
+    let services = retention_services(&port, Some(86_400), Vec::new());
+    let pinned = port
+        .list_events(&topic_query(topic, None))
+        .await
+        .expect("list")
+        .into_iter()
+        .find(|e| e.seq == 3)
+        .expect("seq 3");
+    services
+        .dlq
+        .record(&photon_backend::delivery::DlqRecordParams {
+            event_id: &pinned.event_id,
+            topic_name: topic,
+            topic_key: None,
+            seq: 3,
+            subscription_name: Some("sub-a"),
+            reason: photon_backend::instrumentation::FailureReason::HandlerError,
+            error: "boom".into(),
+        })
+        .expect("dlq record");
+
+    services
+        .retention_reclaimer
+        .sweep_all()
+        .await
+        .expect("sweep");
+
+    assert_eq!(
+        seqs(&port, &topic_query(topic, None)).await,
+        vec![3, 4, 5, 6]
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial(sqlite_write_load)]
+async fn sqlite_truncate_before_batches_100k_rows_without_blocking_appends() {
+    const ROWS: i64 = 100_000;
+    let (port, file) = open_temp_port().await;
+    let port = Arc::new(port);
+    let topic = "test.retention.bulk";
+
+    let path = file.path().to_string_lossy().into_owned();
+    let pool = sqlx::SqlitePool::connect(&format!("sqlite://{path}"))
+        .await
+        .expect("open raw sqlite");
+    // One statement for the whole load keeps the setup cheap next to the other tests.
+    sqlx::query(
+        "WITH RECURSIVE n(seq) AS (SELECT 1 UNION ALL SELECT seq + 1 FROM n WHERE seq < ?)
+         INSERT INTO events
+         (event_id, topic_name, topic_key, seq, actor_json, payload_json, created_at)
+         SELECT 'bulk-' || seq, ?, NULL, seq, '{}', '{}', ? FROM n",
+    )
+    .bind(ROWS)
+    .bind(topic)
+    .bind(two_days_ago().to_rfc3339())
+    .execute(&pool)
+    .await
+    .expect("bulk insert");
+    pool.close().await;
+
+    let truncating = {
+        let port = Arc::clone(&port);
+        tokio::spawn(async move {
+            port.truncate_before(topic, None, ROWS + 1)
+                .await
+                .expect("truncate")
+        })
+    };
+
+    let mut slowest = Duration::ZERO;
+    for i in 0..20 {
+        let started = Instant::now();
+        port.append(
+            "test.retention.bulk.other",
+            None,
+            serde_json::json!({}),
+            serde_json::json!({"n": i}),
+        )
+        .await
+        .expect("append while truncating");
+        slowest = slowest.max(started.elapsed());
+    }
+
+    let removed = truncating.await.expect("join");
+    assert_eq!(removed, u64::try_from(ROWS).expect("rows"));
+    assert!(
+        slowest < Duration::from_secs(2),
+        "an append waited {slowest:?} behind the truncate"
+    );
+    assert_eq!(
+        port.count_events(Some(topic), None, None)
+            .await
+            .expect("count"),
+        Some(0)
+    );
+    assert_eq!(
+        port.count_events(Some("test.retention.bulk.other"), None, None)
+            .await
+            .expect("count"),
+        Some(20)
     );
 }

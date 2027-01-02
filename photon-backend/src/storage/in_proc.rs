@@ -24,6 +24,7 @@ use crate::backend::{SubscriptionControl, SubscriptionPause};
 use crate::error::Result;
 use crate::event::{open_stored_event, seal_event_for_storage, TransportCrypto};
 use crate::models::Event;
+use crate::retention::TopicPartition;
 
 const DEFAULT_REPLAY_BUFFER_SIZE: usize = 1000;
 
@@ -349,6 +350,28 @@ impl StoragePort for InProcStoragePort {
         self.delivery_pins.get(&key).map(|v| *v)
     }
 
+    async fn first_seq_at_or_after(
+        &self,
+        topic_name: &str,
+        topic_key: Option<&str>,
+        cutoff: DateTime<Utc>,
+    ) -> Result<Option<i64>> {
+        let key = replay_key(topic_name, topic_key);
+        let buf = self.replay_buffer.read().await;
+        Ok(buf
+            .get(&key)
+            .and_then(|queue| queue.iter().find(|e| e.created_at >= cutoff).map(|e| e.seq)))
+    }
+
+    async fn list_partitions(&self) -> Result<Vec<TopicPartition>> {
+        let buf = self.replay_buffer.read().await;
+        Ok(buf
+            .values()
+            .filter_map(VecDeque::front)
+            .map(|e| TopicPartition::new(e.topic_name.clone(), e.topic_key.clone()))
+            .collect())
+    }
+
     async fn head_seq(&self, topic_name: &str, topic_key: Option<&str>) -> Result<Option<i64>> {
         let key = partition_key(topic_name, topic_key);
         Ok(self.seq_counters.get(&key).map(|v| *v))
@@ -586,6 +609,114 @@ mod tests {
                 entry.created_at = base + chrono::Duration::seconds(entry.seq);
             }
         }
+    }
+
+    /// Move every stored event of `topic` two days into the past (replay buffer and index).
+    async fn age_out(port: &InProcStoragePort, topic: &str) {
+        let old = Utc::now() - chrono::Duration::days(2);
+        for mut entry in port.events.iter_mut() {
+            if entry.topic_name == topic {
+                entry.created_at = old;
+            }
+        }
+        let mut buf = port.replay_buffer.write().await;
+        for ev in buf.values_mut().flat_map(|q| q.iter_mut()) {
+            if ev.topic_name == topic {
+                ev.created_at = old;
+            }
+        }
+    }
+
+    fn retention_services(port: &Arc<InProcStoragePort>) -> crate::ExecutorServices {
+        crate::ExecutorServices::new(
+            Arc::clone(port) as Arc<dyn StoragePort>,
+            crate::RetentionPolicy {
+                max_age_secs: Some(86_400),
+                pin_dlq: true,
+                sweep_interval_ms: 0,
+                extra_subscriptions: Vec::new(),
+            },
+            None,
+        )
+    }
+
+    async fn seqs(port: &InProcStoragePort, topic: &str, key: Option<&str>) -> Vec<i64> {
+        port.list_by_topic(topic, key, None, 1_000)
+            .await
+            .expect("list")
+            .iter()
+            .map(|e| e.seq)
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn sweep_all_deletes_events_past_max_age_and_keeps_newer() {
+        let port = Arc::new(InProcStoragePort::new(TransportCrypto::from_bytes([3; 32])));
+        let topic = "t.retention.max_age";
+        append_n(&port, topic, None, 5).await;
+        age_out(&port, topic).await;
+        append_n(&port, topic, None, 3).await;
+
+        let reports = retention_services(&port)
+            .retention_reclaimer
+            .sweep_all()
+            .await
+            .expect("sweep");
+
+        assert_eq!(reports.iter().map(|r| r.removed).sum::<u64>(), 5);
+        assert_eq!(seqs(&port, topic, None).await, vec![6, 7, 8]);
+    }
+
+    #[tokio::test]
+    async fn sweep_all_covers_keyed_topic_without_durable_subscriber() {
+        let port = Arc::new(InProcStoragePort::new(TransportCrypto::from_bytes([3; 32])));
+        let topic = "user.notifications";
+        for user in ["u1", "u2", "u3"] {
+            append_n(&port, topic, Some(user), 4).await;
+        }
+        age_out(&port, topic).await;
+        append_n(&port, topic, Some("u1"), 1).await;
+
+        retention_services(&port)
+            .retention_reclaimer
+            .sweep_all()
+            .await
+            .expect("sweep");
+
+        assert_eq!(seqs(&port, topic, Some("u1")).await, vec![5]);
+        for user in ["u2", "u3"] {
+            assert_eq!(seqs(&port, topic, Some(user)).await, Vec::<i64>::new());
+        }
+    }
+
+    #[tokio::test]
+    async fn dlq_record_pins_its_seq_past_max_age() {
+        let port = Arc::new(InProcStoragePort::new(TransportCrypto::from_bytes([3; 32])));
+        let topic = "t.retention.dlq_pin";
+        append_n(&port, topic, None, 6).await;
+        age_out(&port, topic).await;
+
+        let services = retention_services(&port);
+        services
+            .dlq
+            .record(&crate::delivery::DlqRecordParams {
+                event_id: "evt-3",
+                topic_name: topic,
+                topic_key: None,
+                seq: 3,
+                subscription_name: Some("sub-a"),
+                reason: crate::instrumentation::FailureReason::HandlerError,
+                error: "boom".into(),
+            })
+            .expect("dlq record");
+
+        services
+            .retention_reclaimer
+            .sweep_all()
+            .await
+            .expect("sweep");
+
+        assert_eq!(seqs(&port, topic, None).await, vec![3, 4, 5, 6]);
     }
 
     #[tokio::test]

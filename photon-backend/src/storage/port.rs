@@ -25,6 +25,7 @@ use super::query::ListEventsQuery;
 use crate::backend::{SubscriptionControl, SubscriptionPause};
 use crate::error::{PhotonError, Result};
 use crate::models::Event;
+use crate::retention::TopicPartition;
 
 /// Capabilities advertised by a storage port (surfaced via [`crate::backend::GenericPhotonBackend`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -266,7 +267,9 @@ pub trait StoragePort: Send + Sync {
     /// # Contract
     ///
     /// - Default implementation returns `Ok(0)` without removing events.
-    /// - Supporting adapters remove events with `seq < truncate_bound`.
+    /// - Supporting adapters remove events with `seq < truncate_bound` and return how many they
+    ///   removed. Durable adapters delete in bounded batches so other writers are not held off.
+    /// - Checkpoints and the partition's seq counter are left unchanged.
     async fn truncate_before(
         &self,
         topic_name: &str,
@@ -275,6 +278,36 @@ pub trait StoragePort: Send + Sync {
     ) -> Result<u64> {
         let _ = (topic_name, topic_key, truncate_bound);
         Ok(0)
+    }
+
+    /// Lowest `seq` in a partition whose event was created at or after `cutoff` (max-age retention).
+    ///
+    /// # Contract
+    ///
+    /// - Returns `None` when no stored event in the partition is that new.
+    /// - Default returns `None`.
+    /// - Retention reads `None` as "every event is past the max age" and truncates up to
+    ///   [`Self::head_seq`]. A port that wraps another port and passes [`Self::truncate_before`]
+    ///   and [`Self::head_seq`] through must pass this method through too, or it loses the
+    ///   partition's newer events.
+    async fn first_seq_at_or_after(
+        &self,
+        topic_name: &str,
+        topic_key: Option<&str>,
+        cutoff: DateTime<Utc>,
+    ) -> Result<Option<i64>> {
+        let _ = (topic_name, topic_key, cutoff);
+        Ok(None)
+    }
+
+    /// Every `(topic, key)` partition that currently holds events, for retention sweeps.
+    ///
+    /// # Contract
+    ///
+    /// - Each partition appears once; order is unspecified.
+    /// - Default returns an empty vec (the sweep then visits only subscription partitions).
+    async fn list_partitions(&self) -> Result<Vec<TopicPartition>> {
+        Ok(Vec::new())
     }
 
     /// Last delivered seq pin for retention watermarks (optional).

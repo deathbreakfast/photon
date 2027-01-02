@@ -2490,6 +2490,7 @@ dependencies = [
  "futures",
  "photon-backend",
  "serde_json",
+ "serial_test",
  "sqlx",
  "tempfile",
  "tokio",

@@ -6,7 +6,9 @@
 //!
 //! # Limitations
 //!
-//! - Ephemeral-only subscribers are not pinned; use durable checkpoints or conservative TTL.
+//! - Ephemeral-only subscribers are not pinned. Every partition with stored events is swept, and
+//!   events past the max age (default 24 hours) are deleted even when a durable subscriber is
+//!   further behind than that. DLQ pins and hook floors still hold.
 //! - `get_event` returns `None` for truncated events (mitigated by index prune).
 //! - DLQ metadata survives but payloads are gone after truncate (no replay in v0.1.x).
 //! - Run one reclaimer per shared storage destination in distributed deployments.

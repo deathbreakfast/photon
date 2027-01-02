@@ -8,7 +8,7 @@ pub use photon_backend::{
     backend, checkpoint, consumer_group, delivery, delivery_mode, descriptor, error, event,
     handler_ctx, handler_descriptor, handler_registry, instrumentation as backend_instrumentation,
     map_broker_connect_err, models, redact_credentials_in_text, redact_endpoint, registry,
-    sanitize_error_message, shard_router, storage, BackendCapabilities, BackendContext,
+    retention, sanitize_error_message, shard_router, storage, BackendCapabilities, BackendContext,
     BrokerTransportSecurity, DeliveryMode, EmbeddedBackend, Envelope, Event, GenericPhotonBackend,
     GroupOpts, HandlerCtx, HandlerDescriptor, HandlerRegistry, InProcStoragePort, ListEventsQuery,
     PhotonBackend, PhotonError, Result, ShardConfig, StoragePort, SubscribeOpts, Subscription,

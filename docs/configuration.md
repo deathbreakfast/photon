@@ -145,9 +145,11 @@ Architecture: repository `docs/adr/001-consumer-groups.md`. Runnable: `cargo run
 
 | Variable | Default | Source | Purpose |
 |----------|---------|--------|---------|
-| `PHOTON_TRANSPORT_MAX_AGE_SECS` | unset | `photon-backend/src/retention/config.rs` | TTL in seconds; unset = sequence-only retention. |
+| `PHOTON_TRANSPORT_MAX_AGE_SECS` | `86400` | `photon-backend/src/retention/config.rs` | Max event age in seconds; older events are deleted on every sweep, in every partition that holds events. `0` = sequence-only retention. |
 | `PHOTON_RETENTION_PIN_DLQ` | `true` | same | Pin reclaim floor at min DLQ seq per partition. |
 | `PHOTON_RETENTION_SWEEP_MS` | `30000` | same | Background sweep interval; `0` = manual sweep only. |
+
+Each sweep visits every partition with stored events, including topics that no durable subscriber reads (for example live-only notification topics). Two bounds decide what goes: durable checkpoints (minus `PHOTON_TRANSPORT_RETAIN_SEQ`) and the max age. The larger bound wins, so the max age deletes events a durable subscriber hasn't read yet when that subscriber is more than the max age behind. DLQ pins and `RetentionHook::retain_floor_seq` still hold: the max age never deletes at or past them. `SQLite` deletes in batches of 5,000 rows, so appends keep going during a large sweep. Kafka, NATS and Fluvio leave deletion to the broker's own retention.
 
 ### Delivery and tailer
 

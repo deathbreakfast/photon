@@ -8,9 +8,7 @@ use async_trait::async_trait;
 use super::config::RetentionPolicy;
 use super::hook::{PartitionReclaim, RetentionHook};
 use super::partition::{known_subscriptions, merge_partitions, TopicPartition};
-use super::watermark::{
-    compute_watermarks, merge_truncate_bound, truncate_before_arg, WatermarkContext,
-};
+use super::watermark::{compute_watermarks, merge_truncate_bound, WatermarkContext};
 use crate::checkpoint::CheckpointCoalescer;
 use crate::delivery::DlqSink;
 use crate::error::Result;
@@ -26,7 +24,7 @@ pub struct ReclaimReport {
     pub topic_key: Option<String>,
     /// Safe watermark seq used for truncate, if any.
     pub safe_seq: Option<i64>,
-    /// Seq bound passed to truncate.
+    /// Exclusive seq bound passed to truncate (`0` when the sweep truncated nothing).
     pub truncate_bound: i64,
     /// Number of events removed.
     pub removed: u64,
@@ -110,7 +108,7 @@ impl RetentionReclaimer {
         topic: &str,
         topic_key: Option<&str>,
     ) -> Result<ReclaimReport> {
-        let (checkpoint_safe, ttl_keep_from) = compute_watermarks(
+        let marks = compute_watermarks(
             &WatermarkContext {
                 port: &self.port,
                 coalescer: self.coalescer.as_ref(),
@@ -124,20 +122,13 @@ impl RetentionReclaimer {
         )
         .await?;
 
-        if checkpoint_safe.is_none() && ttl_keep_from.is_none() {
-            return Ok(ReclaimReport {
-                topic_name: topic.to_string(),
-                topic_key: topic_key.map(String::from),
-                safe_seq: None,
-                truncate_bound: 0,
-                removed: 0,
-            });
-        }
+        let safe_seq = marks.checkpoint_safe.or(marks.ttl_keep_from);
+        let merged = merge_truncate_bound(marks.checkpoint_safe, marks.ttl_keep_from);
+        // DLQ and hook pins hold even when the max age would cut past them.
+        let bound = marks.hard_floor.map_or(merged, |floor| merged.min(floor));
 
-        let bound = merge_truncate_bound(checkpoint_safe, ttl_keep_from);
-        let safe_seq = checkpoint_safe.or(ttl_keep_from);
-
-        if bound <= 0 {
+        // Seqs start at 1, so a bound of 1 or less removes nothing.
+        if bound <= 1 {
             return Ok(ReclaimReport {
                 topic_name: topic.to_string(),
                 topic_key: topic_key.map(String::from),
@@ -147,10 +138,7 @@ impl RetentionReclaimer {
             });
         }
 
-        let removed = self
-            .port
-            .truncate_before(topic, topic_key, truncate_before_arg(bound))
-            .await?;
+        let removed = self.port.truncate_before(topic, topic_key, bound).await?;
 
         record_retention_reclaim(topic, removed);
         if let Some(safe) = safe_seq {
@@ -204,19 +192,22 @@ impl RetentionReclaimer {
     ///
     /// Returns an error if the operation fails.
     pub async fn sweep_all(&self) -> Result<Vec<ReclaimReport>> {
-        let partitions = self.discover_partitions().await;
+        let partitions = self.discover_partitions().await?;
         self.sweep_partitions(&partitions).await
     }
 
-    async fn discover_partitions(&self) -> Vec<TopicPartition> {
+    /// Subscription partitions, pending checkpoint partitions and every partition the port
+    /// reports as holding events (so topics with no durable subscriber are swept too).
+    async fn discover_partitions(&self) -> Result<Vec<TopicPartition>> {
         let handler_parts = self
             .subscriptions
             .iter()
             .map(|s| TopicPartition::new(s.topic_name.clone(), s.topic_key.clone()));
 
         let pending = self.coalescer.pending_partitions().await;
+        let stored = self.port.list_partitions().await?;
 
-        merge_partitions(handler_parts.chain(pending))
+        Ok(merge_partitions(handler_parts.chain(pending).chain(stored)))
     }
 }
 
